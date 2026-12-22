@@ -1,10 +1,14 @@
 """CV matching and scoring.
 
-Three dimensions, each scored 0-100 and combined into a weighted total:
+Three dimensions, each scored 0-100:
 
-- Technical fit (40%): keyword/skill overlap between job and CV
-- Seniority fit (30%): match between CV seniority and job seniority signals
-- Geographic fit (30%): location match against preferred regions
+- Technical fit: keyword/skill overlap between job and CV
+- Seniority fit: match between CV seniority and job seniority signals
+- Geographic fit: location match against preferred regions
+
+The dimensions are combined with user-editable weights (normalized to
+sum to 100%). Jobs in a user-defined focus region additionally receive
+a user-editable score multiplier.
 """
 
 from __future__ import annotations
@@ -12,12 +16,7 @@ from __future__ import annotations
 import re
 
 from .config import NEGATIVE_KEYWORDS
-from .models import CVProfile, Job
-
-# Weight of each dimension in the total score.
-W_TECHNICAL = 0.40
-W_SENIORITY = 0.30
-W_GEOGRAPHIC = 0.30
+from .models import CVProfile, Job, ScoringConfig
 
 # Seniority signal words mapped to levels. Explicit level words
 # (senior, junior, lead...) carry more weight than role nouns.
@@ -130,10 +129,26 @@ def technical_fit(job: Job, cv: CVProfile) -> tuple[float, list[str]]:
     return score, matched
 
 
+def in_focus_region(job: Job, cv: CVProfile, municipalities: list[str]) -> bool:
+    """Check whether the job location matches a focus region string.
+
+    Focus regions are free-text (e.g. "vaasa", "mustasaari"), so users
+    can list both regions and individual municipalities.
+    """
+    location = (job.location or "").lower()
+    if not location:
+        return False
+    for region in cv.preferred_regions:
+        region = region.lower().strip()
+        if region and region in location:
+            return True
+    return False
+
+
 def geographic_fit(job: Job, cv: CVProfile, municipalities: list[str]) -> float:
     """Score geographic match (0-100)."""
     location = (job.location or "").lower()
-    preferred = [r.lower() for r in cv.preferred_regions]
+    preferred = [r.lower().strip() for r in cv.preferred_regions if r.strip()]
 
     if not preferred:
         # No preference stated: neutral score.
@@ -142,21 +157,9 @@ def geographic_fit(job: Job, cv: CVProfile, municipalities: list[str]) -> float:
     for region in preferred:
         if region in location:
             return 100.0
-        if region in municipalities and any(
-            m.lower() in location for m in municipalities if m.lower() == region
-        ):
-            return 100.0
 
-    # Check if location is in the same broader region as any preference.
-    for region in preferred:
-        if region in municipalities:
-            # The region slug itself is in the municipality list; check
-            # whether the job location matches any municipality of a
-            # preferred region.
-            pass
-
-    # Partial credit: job mentions a municipality we know but not the
-    # exact preferred region.
+    # Partial credit: job location mentions a known municipality of a
+    # focus region's area but not the exact region name.
     known = [m for m in municipalities if m.lower() in location]
     if known:
         return 40.0
@@ -164,7 +167,23 @@ def geographic_fit(job: Job, cv: CVProfile, municipalities: list[str]) -> float:
     return 0.0
 
 
-def score_job(job: Job, cv: CVProfile, municipalities: list[str]) -> Job:
+def normalized_weights(scoring: ScoringConfig) -> tuple[float, float, float]:
+    """Return weights normalized to sum to 1.0 (equal thirds if all zero)."""
+    wt = max(scoring.w_technical, 0.0)
+    ws = max(scoring.w_seniority, 0.0)
+    wg = max(scoring.w_geographic, 0.0)
+    total = wt + ws + wg
+    if total <= 0:
+        return 1 / 3, 1 / 3, 1 / 3
+    return wt / total, ws / total, wg / total
+
+
+def score_job(
+    job: Job,
+    cv: CVProfile,
+    municipalities: list[str],
+    scoring: ScoringConfig,
+) -> Job:
     """Score a single job against the CV profile. Modifies and returns job."""
     tech, matched = technical_fit(job, cv)
     geo = geographic_fit(job, cv, municipalities)
@@ -173,14 +192,21 @@ def score_job(job: Job, cv: CVProfile, municipalities: list[str]) -> Job:
     job_seniority = detect_job_seniority(job_text)
     sen = seniority_fit(cv.seniority_level, job_seniority)
 
+    wt, ws, wg = normalized_weights(scoring)
+    total = tech * wt + sen * ws + geo * wg
+
+    focus = in_focus_region(job, cv, municipalities)
+    if focus and scoring.region_multiplier > 0:
+        total *= scoring.region_multiplier
+    total = min(total, 100.0)
+
     job.technical_fit = round(tech, 1)
     job.seniority_fit = round(sen, 1)
     job.geographic_fit = round(geo, 1)
-    job.total_score = round(
-        tech * W_TECHNICAL + sen * W_SENIORITY + geo * W_GEOGRAPHIC, 1
-    )
+    job.total_score = round(total, 1)
     job.matched_keywords = matched
     job.seniority_detected = job_seniority
+    job.in_focus_region = focus
 
     # Per-job recommendation.
     if job.total_score >= 70:
@@ -195,8 +221,13 @@ def score_job(job: Job, cv: CVProfile, municipalities: list[str]) -> Job:
     return job
 
 
-def score_jobs(jobs: list[Job], cv: CVProfile, municipalities: list[str]) -> list[Job]:
-    return [score_job(j, cv, municipalities) for j in jobs]
+def score_jobs(
+    jobs: list[Job],
+    cv: CVProfile,
+    municipalities: list[str],
+    scoring: ScoringConfig,
+) -> list[Job]:
+    return [score_job(j, cv, municipalities, scoring) for j in jobs]
 
 
 def generate_overall_recommendation(scored_jobs: list[Job], threshold: int) -> str:

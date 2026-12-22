@@ -20,10 +20,11 @@ class Job:
     technical_fit: float = 0.0  # 0-100
     seniority_fit: float = 0.0  # 0-100
     geographic_fit: float = 0.0  # 0-100
-    total_score: float = 0.0  # 0-100 weighted
+    total_score: float = 0.0  # 0-100 weighted + region multiplier
     matched_keywords: list[str] = field(default_factory=list)
     seniority_detected: str = ""
     recommendation: str = ""
+    in_focus_region: bool = False
 
     @property
     def score_percent(self) -> int:
@@ -48,8 +49,30 @@ class CVProfile:
 class ScraperConfig:
     """Configuration for job scraping."""
 
-    region: str = "vaasa"
+    # Empty or "finland" = search all of Finland. Otherwise a Duunitori
+    # area slug such as "vaasa" narrows the search.
+    search_area: str = ""
     region_municipalities: list[str] = field(default_factory=list)
     max_pages_per_query: int = 2
-    include_html_sources: bool = True
+    # Source toggles
+    source_duunitori: bool = True
+    source_jobly: bool = True
+    source_linkedin: bool = True
+    source_career_sites: bool = True
+    source_specific_links: bool = False
+    # Explicit job URLs to fetch and score directly.
+    specific_links: list[str] = field(default_factory=list)
+    # Employer career pages (HTML scraping).
     html_sources: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class ScoringConfig:
+    """Editable scoring weights and region multiplier."""
+
+    w_technical: float = 40.0
+    w_seniority: float = 30.0
+    w_geographic: float = 30.0
+    # Applied to the total score when the job is in a focus region.
+    # 1.0 = no effect, 1.2 = +20%.
+    region_multiplier: float = 1.0
