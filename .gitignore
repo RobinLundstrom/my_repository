@@ -1,0 +1,13 @@
+# User data (contains CV information - never commit!)
+settings.json
+job_matches_*.csv
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Build artifacts
+build/
+dist/
+*.spec
