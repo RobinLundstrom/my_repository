@@ -98,4 +98,3 @@ class ScoringConfig:
     # Applied to the total score when the job is in a focus region.
     # 1.0 = no effect, 1.2 = +20%.
     region_multiplier: float = 1.0
-
