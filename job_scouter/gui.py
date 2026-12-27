@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import config as config_mod
 from . import report, scraper
-from .scorer import score_jobs
+from .scorer import score_jobs, scoring_explanation
 
 EXPLANATION_FOREGROUND = "#555555"
 
@@ -24,6 +24,7 @@ class JobScouterApp(tk.Tk):
 
         self.settings = config_mod.load_settings()
         self.scored_jobs: list = []
+        self.notifications: list = []
         self.bold_font = tkfont.Font(weight="bold")
 
         # Source toggle variables
@@ -40,6 +41,7 @@ class JobScouterApp(tk.Tk):
         self._build_settings_tab(notebook)
         self._build_scan_tab(notebook)
         self._build_results_tab(notebook)
+        self._build_notifications_tab(notebook)
 
     def _setting_row(self, parent: ttk.Frame, row: int, label: str,
                      explanation: str, widget: tk.Widget) -> None:
@@ -200,6 +202,19 @@ class JobScouterApp(tk.Tk):
         )
         row += 1
 
+        # --- Avoid keywords ---
+        self.avoid_var = tk.StringVar(
+            value=", ".join(self.settings.cv.avoid_keywords)
+        )
+        self._setting_row(
+            body, row, "Keywords to avoid",
+            "Comma-separated keywords that heavily penalize a posting when "
+            "found in its title or description (each hit removes 25 points "
+            "and is shown in the scoring breakdown).",
+            ttk.Entry(body, textvariable=self.avoid_var, width=45),
+        )
+        row += 1
+
         # --- Score weights ---
         weights_frame = ttk.Frame(body)
         self.w_tech_var = tk.StringVar(
@@ -295,6 +310,45 @@ class JobScouterApp(tk.Tk):
         self.results_text.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
+    def _build_notifications_tab(self, notebook: ttk.Notebook) -> None:
+        tab = ttk.Frame(notebook, padding=10)
+        notebook.add(tab, text="Notifications")
+
+        ttk.Label(
+            tab,
+            text="Problems and other noteworthy events from the last scan "
+            "(sites that could not be reached, sources that returned no "
+            "jobs, skipped links).",
+            wraplength=600,
+            foreground=EXPLANATION_FOREGROUND,
+        ).pack(anchor="w", pady=(0, 8))
+
+        board = ttk.Frame(tab)
+        board.pack(fill="both", expand=False)
+        self.notifications_text = tk.Text(board, wrap="word", height=14)
+        n_scroll = ttk.Scrollbar(
+            board, orient="vertical", command=self.notifications_text.yview
+        )
+        self.notifications_text.configure(yscrollcommand=n_scroll.set)
+        self.notifications_text.pack(side="left", fill="both", expand=True)
+        n_scroll.pack(side="right", fill="y")
+
+        ttk.Label(
+            tab, text="How the scoring was done", font=self.bold_font
+        ).pack(anchor="w", pady=(12, 4))
+
+        scoring_frame = ttk.Frame(tab)
+        scoring_frame.pack(fill="both", expand=True)
+        scoring_text = tk.Text(scoring_frame, wrap="word", height=16)
+        scoring_text.insert("1.0", scoring_explanation())
+        scoring_text.configure(state="disabled")
+        s_scroll = ttk.Scrollbar(
+            scoring_frame, orient="vertical", command=scoring_text.yview
+        )
+        scoring_text.configure(yscrollcommand=s_scroll.set)
+        scoring_text.pack(side="left", fill="both", expand=True)
+        s_scroll.pack(side="right", fill="y")
+
     # ------------------------------------------------------------- Actions
 
     def _save_settings(self) -> None:
@@ -325,6 +379,9 @@ class JobScouterApp(tk.Tk):
         ]
         cv.focus_employers = [
             e.strip() for e in self.employers_var.get().split(",") if e.strip()
+        ]
+        cv.avoid_keywords = [
+            k.strip() for k in self.avoid_var.get().split(",") if k.strip()
         ]
         cv.full_text = self.cv_text.get("1.0", "end").strip()
 
@@ -361,6 +418,9 @@ class JobScouterApp(tk.Tk):
             cv.focus_employers = [
                 e.strip() for e in self.employers_var.get().split(",") if e.strip()
             ]
+            cv.avoid_keywords = [
+                k.strip() for k in self.avoid_var.get().split(",") if k.strip()
+            ]
             cv.full_text = self.cv_text.get("1.0", "end").strip()
             scraper_cfg.search_area = self.region_var.get().strip()
             scraper_cfg.specific_links = [
@@ -385,10 +445,11 @@ class JobScouterApp(tk.Tk):
 
     def _run_scan(self) -> None:
         try:
-            jobs = scraper.scrape_all(
+            jobs, notifications = scraper.scrape_all(
                 self.settings.scraper,
                 progress_callback=self._progress,
             )
+            self.notifications = notifications
             self._progress(f"Scoring {len(jobs)} jobs...")
             self.scored_jobs = score_jobs(
                 jobs,
@@ -415,13 +476,41 @@ class JobScouterApp(tk.Tk):
         self.results_text.delete("1.0", "end")
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            report.print_report(self.scored_jobs, threshold)
+            report.print_report(
+                self.scored_jobs, threshold, self.notifications
+            )
         self.results_text.insert("1.0", buffer.getvalue())
+        self._update_notifications_tab()
+        errors = [n for n in self.notifications if n.level == "error"]
+        summary = f"Found {len(self.scored_jobs)} jobs."
+        if errors:
+            summary += (
+                f" {len(errors)} source problem(s) - see Notifications tab."
+            )
         messagebox.showinfo(
             "Scan complete",
-            f"Found {len(self.scored_jobs)} jobs. "
-            "See Results tab and export CSV.",
+            summary + " See Results tab and export CSV.",
         )
+
+    def _update_notifications_tab(self) -> None:
+        self.notifications_text.delete("1.0", "end")
+        if not self.notifications:
+            self.notifications_text.insert(
+                "1.0", "(no notifications from this scan)"
+            )
+            return
+        errors = [n for n in self.notifications if n.level == "error"]
+        warnings = [n for n in self.notifications if n.level == "warning"]
+        infos = [n for n in self.notifications if n.level == "info"]
+        for group, items in (
+            ("Errors", errors), ("Warnings", warnings), ("Info", infos)
+        ):
+            if not items:
+                continue
+            self.notifications_text.insert("end", f"{group}\n")
+            for n in items:
+                self.notifications_text.insert("end", "  " + n.format() + "\n")
+            self.notifications_text.insert("end", "\n")
 
     def _export_csv(self) -> None:
         if not self.scored_jobs:
@@ -436,7 +525,9 @@ class JobScouterApp(tk.Tk):
         )
         if path:
             threshold = self.settings.cv.min_score_threshold
-            report.write_csv(self.scored_jobs, path, threshold)
+            report.write_csv(
+                self.scored_jobs, path, threshold, self.notifications
+            )
             messagebox.showinfo("Exported", f"CSV written to:\n{path}")
 
 
