@@ -9,6 +9,10 @@ Three dimensions, each scored 0-100:
 The dimensions are combined with user-editable weights (normalized to
 sum to 100%). Jobs in a user-defined focus region additionally receive
 a user-editable score multiplier.
+
+Every scored job also gets a human-readable breakdown (job.score_breakdown)
+showing exactly how its total was computed, so a 100% score can always be
+traced back to the matches that produced it.
 """
 
 from __future__ import annotations
@@ -17,6 +21,13 @@ import re
 
 from .config import NEGATIVE_KEYWORDS
 from .models import CVProfile, Job, ScoringConfig
+
+# A posting that matches every CV keyword still should not automatically
+# score 100%. The ratio is computed against at least this many keywords,
+# so a short keyword list cannot saturate the score.
+MIN_KEYWORD_BASE = 8
+# Penalty per avoid-keyword hit (user-defined and built-in lists).
+AVOID_HIT_PENALTY = 25.0
 
 # Seniority signal words mapped to levels. Explicit level words
 # (senior, junior, lead...) carry more weight than role nouns.
@@ -83,8 +94,11 @@ def seniority_fit(cv_level: str, job_level: str) -> float:
     return 0.0
 
 
-def technical_fit(job: Job, cv: CVProfile) -> tuple[float, list[str]]:
-    """Score technical keyword overlap between job and CV (0-100)."""
+def technical_fit(job: Job, cv: CVProfile) -> tuple[float, list[str], dict]:
+    """Score technical keyword overlap between job and CV (0-100).
+
+    Returns (score, matched keywords, details dict used for the breakdown).
+    """
     job_text = f"{job.title} {job.company} {job.description}".lower()
     job_tokens = _tokenize(job_text)
 
@@ -93,40 +107,59 @@ def technical_fit(job: Job, cv: CVProfile) -> tuple[float, list[str]]:
     cv_keywords.update(s.lower() for s in cv.skills)
     cv_tokens = _tokenize(cv.full_text)
 
-    matched: list[str] = []
-    for kw in cv_keywords:
+    keyword_matches: list[str] = []
+    for kw in sorted(cv_keywords):
         if not kw:
             continue
         if kw in job_text or kw in job_tokens:
-            matched.append(kw)
+            keyword_matches.append(kw)
 
     # Also match individual CV tokens that appear in the job posting,
     # but only meaningful ones (length >= 4, not generic stopwords).
+    # Token matches are weaker evidence than explicit keywords and count
+    # for half in the ratio below.
     stopwords = {
         "the", "and", "for", "with", "from", "that", "this", "have",
         "will", "you", "your", "our", "are", "was", "were", "been",
         "work", "working", "job", "jobs", "role", "new", "using",
     }
-    for token in cv_tokens:
+    token_matches: list[str] = []
+    for token in sorted(cv_tokens):
         if len(token) >= 4 and token not in stopwords and token in job_tokens:
-            matched.append(token)
+            token_matches.append(token)
 
-    matched = sorted(set(matched))
-
-    # Negative keywords penalize the score.
-    negative_hits = [n for n in NEGATIVE_KEYWORDS if n in job_text]
+    matched = sorted(set(keyword_matches) | set(token_matches))
 
     if not cv_keywords and not cv_tokens:
-        return 0.0, []
+        return 0.0, [], {"keyword_matches": [], "token_matches": [], "base": 0}
 
-    # Score: ratio of matched keywords relative to CV keyword count,
-    # scaled to 0-100. Cap at 100.
-    base = len(cv_keywords) if cv_keywords else max(len(cv_tokens), 1)
-    ratio = min(len(matched) / base, 1.0)
+    # Base: the explicit keyword list, but never fewer than
+    # MIN_KEYWORD_BASE. This prevents a 3-keyword list from reaching 100%
+    # just by matching all three words.
+    base = max(len(cv_keywords), MIN_KEYWORD_BASE, 1)
+    weighted = len(keyword_matches) + 0.5 * len(token_matches)
+    ratio = min(weighted / base, 1.0)
     score = ratio * 100.0
-    if negative_hits:
-        score = max(0.0, score - 20.0 * len(negative_hits))
-    return score, matched
+
+    details = {
+        "keyword_matches": keyword_matches,
+        "token_matches": [t for t in token_matches if t not in keyword_matches],
+        "base": base,
+        "ratio": ratio,
+        "thin_posting": not job.description.strip(),
+    }
+    return score, matched, details
+
+
+def avoid_keyword_hits(job: Job, cv: CVProfile) -> list[str]:
+    """Return avoid-keywords found in the posting title or description."""
+    text = f"{job.title} {job.description}".lower()
+    hits = []
+    for kw in list(cv.avoid_keywords) + list(NEGATIVE_KEYWORDS):
+        kw = (kw or "").lower().strip()
+        if kw and kw in text and kw not in hits:
+            hits.append(kw)
+    return hits
 
 
 def in_focus_region(job: Job, cv: CVProfile, municipalities: list[str]) -> bool:
@@ -185,7 +218,7 @@ def score_job(
     scoring: ScoringConfig,
 ) -> Job:
     """Score a single job against the CV profile. Modifies and returns job."""
-    tech, matched = technical_fit(job, cv)
+    tech, matched, details = technical_fit(job, cv)
     geo = geographic_fit(job, cv, municipalities)
 
     job_text = f"{job.title} {job.description}"
@@ -195,10 +228,17 @@ def score_job(
     wt, ws, wg = normalized_weights(scoring)
     total = tech * wt + sen * ws + geo * wg
 
+    avoid_hits = avoid_keyword_hits(job, cv)
+    if avoid_hits:
+        total -= AVOID_HIT_PENALTY * len(avoid_hits)
+
     focus = in_focus_region(job, cv, municipalities)
+    multiplier_applied = False
     if focus and scoring.region_multiplier > 0:
+        if scoring.region_multiplier != 1.0:
+            multiplier_applied = True
         total *= scoring.region_multiplier
-    total = min(total, 100.0)
+    total = max(0.0, min(total, 100.0))
 
     job.technical_fit = round(tech, 1)
     job.seniority_fit = round(sen, 1)
@@ -207,6 +247,54 @@ def score_job(
     job.matched_keywords = matched
     job.seniority_detected = job_seniority
     job.in_focus_region = focus
+    job.avoid_hits = avoid_hits
+
+    # Human-readable breakdown of every step above.
+    pct = lambda w: f"{w * 100:.0f}%"  # noqa: E731
+    breakdown = [
+        (
+            f"Technical: {tech:.0f}% x weight {pct(wt)} = {tech * wt:.1f} pts. "
+            f"Matched {len(details['keyword_matches'])} explicit keyword(s) "
+            f"({', '.join(details['keyword_matches']) or 'none'}) and "
+            f"{len(details['token_matches'])} weak CV-word match(es) "
+            f"({', '.join(details['token_matches'][:10]) or 'none'}) out of a "
+            f"base of {details['base']} (explicit keywords, minimum "
+            f"{MIN_KEYWORD_BASE})."
+        )
+    ]
+    if details.get("thin_posting"):
+        breakdown.append(
+            "Note: this posting has no description text, so the technical "
+            "match is based on the title only - open the link to verify."
+        )
+    breakdown.append(
+        f"Seniority: {sen:.0f}% x weight {pct(ws)} = {sen * ws:.1f} pts. "
+        f"CV level '{cv.seniority_level}' vs detected level "
+        f"'{job_seniority}' (exact 100, adjacent 60, two off 25)."
+    )
+    if geo == 100.0:
+        geo_note = "location contains a preferred region"
+    elif geo == 40.0:
+        geo_note = "location mentions a known nearby municipality"
+    elif geo == 50.0:
+        geo_note = "no preferred regions configured, neutral score"
+    else:
+        geo_note = "location outside preferred regions"
+    breakdown.append(
+        f"Geographic: {geo:.0f}% x weight {pct(wg)} = {geo * wg:.1f} pts "
+        f"({geo_note}: '{job.location or 'unknown'}')."
+    )
+    if avoid_hits:
+        breakdown.append(
+            f"Avoid-keyword penalty: -{AVOID_HIT_PENALTY:.0f} x "
+            f"{len(avoid_hits)} for hit(s): {', '.join(avoid_hits)}."
+        )
+    if multiplier_applied:
+        breakdown.append(
+            f"Focus-region multiplier: x{scoring.region_multiplier} applied."
+        )
+    breakdown.append(f"TOTAL: {total:.1f} -> {job.score_percent}%.")
+    job.score_breakdown = breakdown
 
     # Per-job recommendation.
     if job.total_score >= 70:
@@ -228,6 +316,31 @@ def score_jobs(
     scoring: ScoringConfig,
 ) -> list[Job]:
     return [score_job(j, cv, municipalities, scoring) for j in jobs]
+
+
+def scoring_explanation() -> str:
+    """A short explanation of how the scoring works, for reports and GUI."""
+    return (
+        "HOW THE SCORING WORKS\n"
+        "Each job gets three 0-100 dimension scores:\n"
+        "1. Technical fit - how many of your CV keywords appear in the\n"
+        "   posting (title + description). Explicit keywords from the\n"
+        "   Keywords setting count fully; other words from your CV text\n"
+        "   count half. The ratio is computed against at least\n"
+        f"   {MIN_KEYWORD_BASE} keywords, so a short keyword list cannot\n"
+        "   reach 100% just by matching everything.\n"
+        "2. Seniority fit - the posting's detected level (junior/middle/\n"
+        "   senior/lead) is compared to your configured level: exact match\n"
+        "   100, one level off 60, two off 25, three off 0.\n"
+        "3. Geographic fit - 100 if the location contains a preferred\n"
+        "   region, 40 if it mentions a known nearby municipality,\n"
+        "   otherwise 0 (50 if no regions are configured).\n"
+        "Total = weighted average (default 40% technical, 30% seniority,\n"
+        "30% geographic), then minus "
+        f"{AVOID_HIT_PENALTY:.0f} points per avoid-keyword hit, then the\n"
+        "focus-region multiplier, capped at 0-100. Every job's Results\n"
+        "entry shows this calculation line by line."
+    )
 
 
 def generate_overall_recommendation(scored_jobs: list[Job], threshold: int) -> str:
