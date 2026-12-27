@@ -1,4 +1,10 @@
-"""Job scraping: Duunitori, Jobly, LinkedIn, career pages, specific links."""
+"""Job scraping: Duunitori, Jobly, LinkedIn, career pages, specific links.
+
+Every scraper reports its outcome to a notification board: how many jobs
+it returned, and any problem that stopped or degraded it (network error,
+blocked site, empty results). The notifications are returned together
+with the jobs so the GUI and reports can display them.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +16,7 @@ from urllib.parse import urljoin, urlparse, parse_qsl, urlencode, urlunparse
 import requests
 from bs4 import BeautifulSoup
 
-from .models import Job, ScraperConfig
+from .models import Job, Notification, ScraperConfig
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -77,7 +83,9 @@ def _clean_linkedin_url(url: str) -> str:
 # Duunitori
 # ---------------------------------------------------------------------------
 
-def fetch_duunitori(config: ScraperConfig) -> list[Job]:
+def fetch_duunitori(
+    config: ScraperConfig, notify, progress
+) -> list[Job]:
     """Fetch listings from the Duunitori public JSON API.
 
     With an empty search_area the API returns listings for all of Finland.
@@ -86,6 +94,7 @@ def fetch_duunitori(config: ScraperConfig) -> list[Job]:
     session = _session()
     area = (config.search_area or "").strip()
     nationwide = not area or area.lower() == "finland"
+    failures = 0
 
     for query in SEARCH_QUERIES:
         for page in range(1, config.max_pages_per_query + 1):
@@ -99,6 +108,7 @@ def fetch_duunitori(config: ScraperConfig) -> list[Job]:
                 resp.raise_for_status()
                 data = resp.json()
             except Exception as exc:  # noqa: BLE001
+                failures += 1
                 _log(f"  ! Duunitori '{query}' page {page} failed: {exc}")
                 break
 
@@ -128,6 +138,18 @@ def fetch_duunitori(config: ScraperConfig) -> list[Job]:
             time.sleep(PAUSE_BETWEEN_CALLS)
         time.sleep(PAUSE_BETWEEN_CALLS)
 
+    if failures >= len(SEARCH_QUERIES):
+        notify("error", "Duunitori",
+               "all queries failed - no jobs were scraped from this source")
+    elif failures:
+        notify("warning", "Duunitori",
+               f"{failures} of {len(SEARCH_QUERIES)} queries failed; "
+               f"{len(jobs)} jobs were scraped from the remaining queries")
+    elif not jobs:
+        notify("warning", "Duunitori",
+               "no jobs were scraped from this source (0 results)")
+    else:
+        notify("info", "Duunitori", f"{len(jobs)} jobs scraped")
     return list(jobs.values())
 
 
@@ -135,7 +157,7 @@ def fetch_duunitori(config: ScraperConfig) -> list[Job]:
 # LinkedIn (public HTML search pages)
 # ---------------------------------------------------------------------------
 
-def fetch_linkedin(config: ScraperConfig) -> list[Job]:
+def fetch_linkedin(config: ScraperConfig, notify, progress) -> list[Job]:
     """Scrape public LinkedIn job search pages (no login required).
 
     Uses the server-rendered results HTML. Location is Finland unless a
@@ -144,6 +166,8 @@ def fetch_linkedin(config: ScraperConfig) -> list[Job]:
     jobs: dict[str, Job] = {}
     session = _session()
     location = "Finland"
+    failures = 0
+    got_results = False
 
     for query in SEARCH_QUERIES:
         for page in range(config.max_pages_per_query):
@@ -160,6 +184,7 @@ def fetch_linkedin(config: ScraperConfig) -> list[Job]:
                 )
                 resp.raise_for_status()
             except Exception as exc:  # noqa: BLE001
+                failures += 1
                 _log(f"  ! LinkedIn '{query}' start {start} failed: {exc}")
                 break
 
@@ -167,6 +192,7 @@ def fetch_linkedin(config: ScraperConfig) -> list[Job]:
             cards = soup.select("div.base-search-card")
             if not cards:
                 break
+            got_results = True
             for card in cards:
                 title_el = card.select_one("h3.base-search-card__title")
                 link_el = card.select_one("a.base-card__full-link[href]")
@@ -191,6 +217,19 @@ def fetch_linkedin(config: ScraperConfig) -> list[Job]:
             time.sleep(PAUSE_BETWEEN_CALLS)
         time.sleep(PAUSE_BETWEEN_CALLS)
 
+    if failures and not got_results:
+        notify("error", "LinkedIn",
+               "could not be reached - no jobs were scraped from this "
+               f"source ({failures} failed request(s))")
+    elif failures:
+        notify("warning", "LinkedIn",
+               f"{failures} request(s) failed; {len(jobs)} jobs were "
+               "scraped from the rest")
+    elif not jobs:
+        notify("warning", "LinkedIn",
+               "no jobs were scraped from this source (0 results)")
+    else:
+        notify("info", "LinkedIn", f"{len(jobs)} jobs scraped")
     return list(jobs.values())
 
 
@@ -198,11 +237,11 @@ def fetch_linkedin(config: ScraperConfig) -> list[Job]:
 # Jobly (best effort - the site may block automated requests)
 # ---------------------------------------------------------------------------
 
-def fetch_jobly(config: ScraperConfig) -> list[Job]:
+def fetch_jobly(config: ScraperConfig, notify, progress) -> list[Job]:
     """Best-effort scrape of Jobly.fi search pages.
 
     Jobly uses bot protection; if requests are blocked the source is
-    skipped with a log message and the other sources still run.
+    skipped with a notification and the other sources still run.
     """
     jobs: dict[str, Job] = {}
     session = _session()
@@ -216,6 +255,13 @@ def fetch_jobly(config: ScraperConfig) -> list[Job]:
             )
             resp.raise_for_status()
         except Exception as exc:  # noqa: BLE001
+            detail = "blocked or unreachable"
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status:
+                detail = f"HTTP {status}"
+            notify("error", "Jobly",
+                   f"could not be reached ({detail}) - no jobs were scraped "
+                   "from this source; the other sources still ran")
             _log(f"  ! Jobly '{query}' failed: {exc} (source skipped)")
             return list(jobs.values())
 
@@ -240,6 +286,11 @@ def fetch_jobly(config: ScraperConfig) -> list[Job]:
             )
         time.sleep(PAUSE_BETWEEN_CALLS)
 
+    if not jobs:
+        notify("warning", "Jobly",
+               "no jobs were scraped from this source (0 results)")
+    else:
+        notify("info", "Jobly", f"{len(jobs)} jobs scraped")
     return list(jobs.values())
 
 
@@ -247,16 +298,22 @@ def fetch_jobly(config: ScraperConfig) -> list[Job]:
 # Employer career pages
 # ---------------------------------------------------------------------------
 
-def fetch_html_sources(config: ScraperConfig) -> list[Job]:
+def fetch_html_sources(config: ScraperConfig, notify, progress) -> list[Job]:
     """Scrape job links from configured company career pages."""
     jobs: list[Job] = []
     session = _session()
     for src in config.html_sources:
+        name = src.get("name", src.get("url", "career page"))
         try:
             resp = session.get(src["url"], timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
         except Exception as exc:  # noqa: BLE001
-            _log(f"  ! {src['name']} failed: {exc}")
+            notify(
+                "error", name,
+                f"could not be reached ({exc}) - no jobs were scraped "
+                "from this source",
+            )
+            _log(f"  ! {name} failed: {exc}")
             continue
 
         soup = BeautifulSoup(resp.text, "html.parser")
@@ -276,11 +333,19 @@ def fetch_html_sources(config: ScraperConfig) -> list[Job]:
             jobs.append(
                 Job(
                     title=title,
-                    company=src["name"],
+                    company=name,
                     location=f"{config.search_area or 'Finland'} (check listing)",
                     url=href,
-                    source=src["name"],
+                    source=name,
                 )
+            )
+        if seen:
+            notify("info", name, f"{len(seen)} job link(s) scraped")
+        else:
+            notify(
+                "warning", name,
+                "reached the site but found no job links (the page may "
+                "render its listings with JavaScript) - treat as empty",
             )
         time.sleep(PAUSE_BETWEEN_CALLS)
     return jobs
@@ -290,7 +355,7 @@ def fetch_html_sources(config: ScraperConfig) -> list[Job]:
 # Specific links
 # ---------------------------------------------------------------------------
 
-def fetch_specific_links(links: list[str]) -> list[Job]:
+def fetch_specific_links(links: list[str], notify) -> list[Job]:
     """Fetch individual job posting URLs and extract basic metadata."""
     jobs: list[Job] = []
     session = _session()
@@ -302,6 +367,8 @@ def fetch_specific_links(links: list[str]) -> list[Job]:
             resp = session.get(url, timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
         except Exception as exc:  # noqa: BLE001
+            notify("error", "Specific link",
+                   f"could not be reached: {url} ({exc})")
             _log(f"  ! Specific link failed: {url}: {exc}")
             continue
 
@@ -313,6 +380,8 @@ def fetch_specific_links(links: list[str]) -> list[Job]:
         if not title and soup.title and soup.title.string:
             title = soup.title.string.strip()
         if not title:
+            notify("warning", "Specific link",
+                   f"no title found, skipped: {url}")
             _log(f"  ! Specific link has no title, skipped: {url}")
             continue
 
@@ -334,11 +403,13 @@ def fetch_specific_links(links: list[str]) -> list[Job]:
                 company=company or "(company not stated)",
                 location="(see link)",
                 url=url,
-                source="Specific link",
+                source="Specific links",
                 description=description,
             )
         )
         time.sleep(PAUSE_BETWEEN_CALLS)
+    if links and jobs:
+        notify("info", "Specific links", f"{len(jobs)} listing(s) fetched")
     return jobs
 
 
@@ -361,43 +432,54 @@ def dedupe(jobs: list[Job]) -> list[Job]:
 def scrape_all(
     config: ScraperConfig,
     progress_callback=None,
-) -> list[Job]:
-    """Run all enabled scrapers and return deduplicated jobs."""
+) -> tuple[list[Job], list[Notification]]:
+    """Run all enabled scrapers.
+
+    Returns (deduplicated jobs, notifications). Every source reports its
+    outcome - job count, failures, or empty results - as a Notification.
+    """
     all_jobs: list[Job] = []
+    notifications: list[Notification] = []
 
     def progress(message: str) -> None:
         if progress_callback:
             progress_callback(message)
         _log(message)
 
+    def notify(level: str, source: str, message: str) -> None:
+        notifications.append(Notification(level=level, source=source,
+                                          message=message))
+        _log(f"  [{level}] {source}: {message}")
+
     if config.source_duunitori:
         progress("Fetching Duunitori listings...")
-        duunitori_jobs = fetch_duunitori(config)
-        _log(f"  {len(duunitori_jobs)} listings from Duunitori.")
+        duunitori_jobs = fetch_duunitori(config, notify, progress)
         all_jobs.extend(duunitori_jobs)
 
     if config.source_linkedin:
         progress("Scraping LinkedIn search pages...")
-        linkedin_jobs = fetch_linkedin(config)
-        _log(f"  {len(linkedin_jobs)} listings from LinkedIn.")
+        linkedin_jobs = fetch_linkedin(config, notify, progress)
         all_jobs.extend(linkedin_jobs)
 
     if config.source_jobly:
         progress("Trying Jobly.fi...")
-        jobly_jobs = fetch_jobly(config)
-        _log(f"  {len(jobly_jobs)} listings from Jobly.")
+        jobly_jobs = fetch_jobly(config, notify, progress)
         all_jobs.extend(jobly_jobs)
 
     if config.source_career_sites and config.html_sources:
         progress("Scraping employer career pages...")
-        html_jobs = fetch_html_sources(config)
-        _log(f"  {len(html_jobs)} links from career pages.")
+        html_jobs = fetch_html_sources(config, notify, progress)
         all_jobs.extend(html_jobs)
 
     if config.source_specific_links and config.specific_links:
         progress("Fetching specific links...")
-        specific_jobs = fetch_specific_links(config.specific_links)
-        _log(f"  {len(specific_jobs)} listings from specific links.")
+        specific_jobs = fetch_specific_links(config.specific_links, notify)
         all_jobs.extend(specific_jobs)
 
-    return dedupe(all_jobs)
+    errors = [n for n in notifications if n.level == "error"]
+    if errors:
+        progress(
+            f"Finished with {len(errors)} source problem(s) - "
+            "see the Notifications tab."
+        )
+    return dedupe(all_jobs), notifications
