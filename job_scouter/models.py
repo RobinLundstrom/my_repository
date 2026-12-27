@@ -25,10 +25,29 @@ class Job:
     seniority_detected: str = ""
     recommendation: str = ""
     in_focus_region: bool = False
+    # Human-readable scoring breakdown lines (one per scoring step).
+    score_breakdown: list[str] = field(default_factory=list)
+    # Avoid-keywords found in this posting (title/description).
+    avoid_hits: list[str] = field(default_factory=list)
 
     @property
     def score_percent(self) -> int:
         return int(round(self.total_score))
+
+
+@dataclass
+class Notification:
+    """A note-worthy event during scraping, shown in the notification board."""
+
+    level: str  # "info", "warning" or "error"
+    source: str
+    message: str
+
+    def format(self) -> str:
+        icon = {"info": "[i]", "warning": "[!]", "error": "[X]"}.get(
+            self.level, "[i]"
+        )
+        return f"{icon} {self.source}: {self.message}"
 
 
 @dataclass
@@ -42,6 +61,9 @@ class CVProfile:
     skills: list[str] = field(default_factory=list)
     preferred_regions: list[str] = field(default_factory=list)
     focus_employers: list[str] = field(default_factory=list)
+    # Keywords that disqualify or heavily penalize a posting when found
+    # in its title or description.
+    avoid_keywords: list[str] = field(default_factory=list)
     min_score_threshold: int = 30
 
 
@@ -76,3 +98,4 @@ class ScoringConfig:
     # Applied to the total score when the job is in a focus region.
     # 1.0 = no effect, 1.2 = +20%.
     region_multiplier: float = 1.0
+
