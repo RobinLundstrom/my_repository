@@ -6,8 +6,8 @@ import csv
 import os
 from datetime import date
 
-from .models import Job
-from .scorer import generate_overall_recommendation
+from .models import Job, Notification
+from .scorer import generate_overall_recommendation, scoring_explanation
 
 TOP_N = 5
 
@@ -35,7 +35,8 @@ def ranked_lists(jobs: list[Job]) -> dict[str, list[Job]]:
     }
 
 
-def write_csv(jobs: list[Job], path: str, threshold: int) -> str:
+def write_csv(jobs: list[Job], path: str, threshold: int,
+              notifications: list[Notification] | None = None) -> str:
     """Write a structured CSV report.
 
     Sections:
@@ -45,6 +46,8 @@ def write_csv(jobs: list[Job], path: str, threshold: int) -> str:
       4. Best geographic fit (top 5)
       5. Recommendation summary
       6. Other jobs considered (score >= threshold)
+      7. Scoring breakdown for the overall top 5
+      8. Notifications (source problems and other events)
     """
     eligible = filter_eligible(jobs, threshold)
     lists = ranked_lists(eligible)
@@ -123,6 +126,25 @@ def write_csv(jobs: list[Job], path: str, threshold: int) -> str:
             ])
         if not rest:
             writer.writerow(["(no additional jobs above threshold)"])
+        writer.writerow([])
+
+        # Section 7: Scoring breakdown for the overall top 5
+        writer.writerow(["SCORING BREAKDOWN - OVERALL TOP 5"])
+        for job in overall:
+            writer.writerow([
+                f"{job.title} - {job.company} ({job.score_percent}%)"
+            ])
+            for line in job.score_breakdown:
+                writer.writerow([line])
+            writer.writerow([])
+
+        # Section 8: Notifications (source problems and other events)
+        writer.writerow(["NOTIFICATIONS"])
+        if notifications:
+            for n in notifications:
+                writer.writerow([n.format()])
+        else:
+            writer.writerow(["(no notifications from this scan)"])
 
     return path
 
@@ -143,7 +165,8 @@ def _print_job_line(job: Job, score_label: str, score_value: int) -> None:
     print(f"         {job.url}")
 
 
-def print_report(jobs: list[Job], threshold: int) -> None:
+def print_report(jobs: list[Job], threshold: int,
+                 notifications: list[Notification] | None = None) -> None:
     """Print a formatted report to stdout with the four ranked lists."""
     eligible = filter_eligible(jobs, threshold)
     lists = ranked_lists(eligible)
@@ -172,9 +195,27 @@ def print_report(jobs: list[Job], threshold: int) -> None:
         print()
 
     print("=" * 70)
+    print("SCORING BREAKDOWN - OVERALL TOP 5")
+    print("=" * 70)
+    for job in lists["overall"]:
+        print(f"  {job.title} - {job.company} ({job.score_percent}%)")
+        for line in job.score_breakdown:
+            print(f"    - {line}")
+        print()
+
+    print("=" * 70)
     print("RECOMMENDATION SUMMARY")
     print("=" * 70)
     print(generate_overall_recommendation(jobs, threshold))
+
+    print("\n" + "=" * 70)
+    print("NOTIFICATIONS")
+    print("=" * 70)
+    if notifications:
+        for n in notifications:
+            print("  " + n.format())
+    else:
+        print("  (no notifications from this scan)")
 
     overall_urls = {j.url for j in lists["overall"]}
     rest = [j for j in eligible if j.url not in overall_urls]
