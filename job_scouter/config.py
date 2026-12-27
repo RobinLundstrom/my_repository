@@ -90,6 +90,9 @@ class AppSettings:
             skills=cv_data.get("skills", []),
             preferred_regions=cv_data.get("preferred_regions", []),
             focus_employers=cv_data.get("focus_employers", []),
+            avoid_keywords=cv_data.get(
+                "avoid_keywords", list(NEGATIVE_KEYWORDS)
+            ),
             min_score_threshold=cv_data.get("min_score_threshold", 30),
         )
         scraper = ScraperConfig(
@@ -150,6 +153,7 @@ def default_settings() -> AppSettings:
             "veo", "danfoss", "vexve", "enevo", "novia", "kongsberg",
             "wilo", "vaisala", "vaasan sähkö",
         ],
+        avoid_keywords=list(NEGATIVE_KEYWORDS),
         min_score_threshold=30,
     )
     scraper = ScraperConfig(
